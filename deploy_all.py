@@ -44,6 +44,7 @@ print('Folders ready')
 adventure_apk = 'build\\app\\outputs\\flutter-apk\\app-adventure-release.apk'
 hd_apk = 'build\\app\\outputs\\flutter-apk\\app-highway_devils-release.apk'
 afriforum_apk = 'build\\app\\outputs\\flutter-apk\\app-afriforum-release.apk'
+default_apk = 'build\\app\\outputs\\flutter-apk\\app-default-release.apk'
 
 if os.path.exists(adventure_apk):
     shutil.copy(adventure_apk, 'build\\web\\apk\\adventure.apk')
@@ -63,6 +64,12 @@ if os.path.exists(afriforum_apk):
 else:
     print('  [SKIP] AfriForum APK not found — run flutter build apk --flavor afriforum --release first')
 
+if os.path.exists(default_apk):
+    shutil.copy(default_apk, 'build\\web\\apk\\guardian-sos.apk')
+    print('  [OK] guardian-sos.apk (default flavor, used for Edenvale CPF and other generic pilots)')
+else:
+    print('  [SKIP] Default flavor APK not found — run flutter build apk --flavor default --release first')
+
 # ─────────────────────────────────────────────────────────────────
 # Step 3 — Copy join pages from Downloads (handles duplicates)
 # ─────────────────────────────────────────────────────────────────
@@ -70,6 +77,7 @@ pages = {
     'adventure-company.html': 'adventure-company.html',
     'highway-devils.html': 'highway-devils.html',
     'afriforum.html': 'afriforum.html',
+    'edenvale-cpf.html': 'edenvale-cpf.html',
 }
 
 for search_name, save_name in pages.items():
@@ -109,6 +117,8 @@ print('\nAll live at:')
 print('  https://sos.cyberwarriors.co.za/join/adventure-company.html')
 print('  https://sos.cyberwarriors.co.za/join/highway-devils.html')
 print('  https://sos.cyberwarriors.co.za/join/afriforum.html')
+print('  https://sos.cyberwarriors.co.za/join/edenvale-cpf.html')
 print('  https://sos.cyberwarriors.co.za/apk/adventure.apk')
 print('  https://sos.cyberwarriors.co.za/apk/highway-devils.apk')
 print('  https://sos.cyberwarriors.co.za/apk/afriforum.apk')
+print('  https://sos.cyberwarriors.co.za/apk/guardian-sos.apk')
