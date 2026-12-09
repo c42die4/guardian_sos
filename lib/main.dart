@@ -29,6 +29,8 @@ import 'package:flutter_compass/flutter_compass.dart';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'nearby_help.dart';
+import 'checkin.dart';
 
 Uint8List _generateBeepTone({int frequency = 900, int durationMs = 150, int sampleRate = 44100}) {
   final int numSamples = (sampleRate * durationMs / 1000).round();
@@ -907,6 +909,7 @@ class SOSApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: nearbyNavigatorKey,
       debugShowCheckedModeBanner: false,
       title: 'Secure Response',
       theme: ThemeData(brightness: Brightness.dark, primarySwatch: Colors.red),
@@ -1570,7 +1573,10 @@ class _AppShellState extends State<AppShell> {
     _stopOrphanedService();
     _startToggleFlashTimer();
     _listenForAlerts();
-
+    // v1.22: nearby helpers - location updates + opening NEARBY pushes
+    if (!kIsWeb) NearbyHelpController.instance.start();
+    // v1.22: daily check-in - counts app-open as OK, opens check-in pushes
+    if (!kIsWeb) CheckInController.instance.start();
   }
 
   Future<void> _stopOrphanedService() async {
@@ -1854,6 +1860,24 @@ class _AppShellState extends State<AppShell> {
                     MaterialPageRoute(
                         builder: (_) =>
                             FamilyScreen(company: currentCompany!))),
+              ),
+            if (!isOfficerMode && !kIsWeb)
+              IconButton(
+                icon: const Icon(Icons.alarm_on),
+                tooltip: 'Daily check-in',
+                onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const CheckInSettingsScreen())),
+              ),
+            if (currentRole != 'dependent' && !kIsWeb)
+              IconButton(
+                icon: const Icon(Icons.volunteer_activism),
+                tooltip: 'Incidents near me',
+                onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const NearbyIncidentsScreen())),
               ),
             if (currentRole != 'dependent') ...[
               // Radius button  -  only show in officer mode
@@ -3129,6 +3153,10 @@ class _SOSScreenState extends State<SOSScreen>
       }
       // Handle foreground notifications
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+        // NEARBY pushes get their own prompt (see nearby_help.dart)
+        // Check-in pushes are handled in checkin.dart
+        final kind = (message.data['kind'] ?? '').toString();
+        if (kind == 'NEARBY' || kind.startsWith('CHECKIN')) return;
         if (message.notification != null && mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
@@ -5237,6 +5265,15 @@ class _VersionScreenState extends State<VersionScreen> {
 
   static const List<Map<String, String>> _changelog = [
     {
+      'version': '1.22.0',
+      'notes': 'New: Help people nearby. Switch it on to be alerted when '
+          'someone near you needs help, even if they are not in your club '
+          'or group. You choose the types of incident and the distance.\n'
+          'New: Daily check-in (alarm clock icon). For someone living alone: '
+          'if there is no "I\'m OK" by the chosen time, family and '
+          'responders are alerted to call and check.'
+    },
+    {
       'version': '1.12.0',
       'notes': 'Fixed SOS screen layout so buttons no longer get cut off. '
           'Added a QR code to the family invite screen for faster app '
@@ -5288,11 +5325,11 @@ class _VersionScreenState extends State<VersionScreen> {
   Future<void> _checkForUpdate() async {
     try {
       final response = await http.get(Uri.parse(
-          'https://api.github.com/repos/c42die4/guardian_sos/releases/latest'));
+          'https://sos.cyberwarriors.co.za/apk/version.json'));
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body) as Map<String, dynamic>;
         final latestTag =
-            (data['tag_name'] as String?)?.replaceFirst('v', '');
+            data['version'] as String?;
         final info = await PackageInfo.fromPlatform();
         if (latestTag != null && latestTag != info.version && mounted) {
           setState(() => _updateAvailable = latestTag);
@@ -5345,11 +5382,11 @@ class _VersionScreenState extends State<VersionScreen> {
                   GestureDetector(
                     onTap: () {
                       final apkName = appFlavor == 'adventure'
-                          ? 'app-adventure-release.apk'
-                          : 'app-highway_devils-release.apk';
+                          ? 'adventure.apk'
+                          : 'highway-devils.apk';
                       launchUrl(
                           Uri.parse(
-                              'https://github.com/c42die4/guardian_sos/releases/download/v$_updateAvailable/$apkName'),
+                              'https://sos.cyberwarriors.co.za/apk/$apkName'),
                           mode: LaunchMode.externalApplication);
                     },
                     child: Container(

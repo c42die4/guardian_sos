@@ -7,6 +7,131 @@ const crypto = require("crypto");
 admin.initializeApp();
 
 // ─────────────────────────────────────────────────────────────────
+// v1.22 NEARBY HELPERS
+// People in ANY company can switch on "Help people nearby" in the app.
+// Their device doc then carries:
+//   helpNearby: true
+//   helpTypes: ["EMERGENCY", "BREAKDOWN", "LOST", "OTHER"] (any subset)
+//   helpRadiusKm: 2 | 5 | 10 | 25 | 50
+//   helpLat / helpLng: rough location (rounded to ~1 km)
+//   helpSeenAt: when that rough location was last updated
+// When an alert is created, helpers outside the alert's own company
+// (that company is already notified separately) get a push if the
+// alert type matches and they are within their chosen distance.
+// The push carries NO exact location - the helper only gets that
+// after tapping "I'm coming" in the app.
+// ─────────────────────────────────────────────────────────────────
+const NEARBY_MAX_AGE_HOURS = 12;
+
+function helpCategory(helpType) {
+  switch (helpType) {
+    case "SOS":
+    case "CRASH":
+    case "MEDICAL":
+      return "EMERGENCY";
+    case "BREAKDOWN":
+    case "FUEL":
+      return "BREAKDOWN";
+    case "LOST":
+      return "LOST";
+    default:
+      return "OTHER";
+  }
+}
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const toRad = (d) => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function notifyNearbyHelpers(alertId, alert, title, isUrgent) {
+  const lat = Number(alert.lat) || 0;
+  const lng = Number(alert.lng) || 0;
+  if (lat === 0 && lng === 0) {
+    console.log("Nearby: alert has no location, skipping");
+    return;
+  }
+  const category = helpCategory(alert.helpType || "SOS");
+  const cutoffMs = Date.now() - NEARBY_MAX_AGE_HOURS * 60 * 60 * 1000;
+  const firstName = String(alert.userName || "Someone").trim().split(/\s+/)[0];
+
+  const helpersSnap = await admin.firestore()
+      .collection("devices")
+      .where("helpNearby", "==", true)
+      .get();
+
+  const tokens = [];
+  const ids = [];
+  const distances = [];
+  helpersSnap.forEach((doc) => {
+    const d = doc.data();
+    if (!d.fcmToken) return;
+    if (doc.id === alert.deviceId) return; // the person in trouble
+    if (d.companyId === alert.companyId) return; // already notified by company
+    const types = Array.isArray(d.helpTypes) ? d.helpTypes : ["EMERGENCY"];
+    if (!types.includes(category)) return;
+    const seen = d.helpSeenAt && d.helpSeenAt.toMillis ? d.helpSeenAt.toMillis() : 0;
+    if (seen < cutoffMs) return; // location too old to trust
+    const hLat = Number(d.helpLat);
+    const hLng = Number(d.helpLng);
+    if (!hLat && !hLng) return;
+    const radius = Number(d.helpRadiusKm) || 10;
+    const km = haversineKm(lat, lng, hLat, hLng);
+    if (km > radius) return;
+    tokens.push(d.fcmToken);
+    ids.push(doc.id);
+    distances.push(km);
+  });
+
+  if (tokens.length === 0) {
+    console.log("Nearby: no matching helpers");
+    return;
+  }
+
+  console.log(`Nearby: notifying ${tokens.length} helpers for alert ${alertId}`);
+
+  // Send one message per helper so each sees their own distance.
+  const sends = tokens.map((token, i) => {
+    const km = distances[i];
+    const kmText = km < 1 ? "under 1 km" : `${Math.round(km)} km`;
+    return admin.messaging().send({
+      notification: {
+        title: `NEARBY: ${title.replace(/ — .*$/, "")}`,
+        body: `${firstName} needs help, ${kmText} from you. Can you help?`,
+      },
+      data: {
+        kind: "NEARBY",
+        alertId: alertId,
+        helpType: String(alert.helpType || "SOS"),
+        firstName: firstName,
+        distanceKm: km.toFixed(1),
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "sos_alerts",
+          priority: isUrgent ? "max" : "high",
+          ...(isUrgent ? {sound: "siren", defaultSound: false} : {defaultSound: true}),
+        },
+      },
+      token: token,
+    }).catch((err) => {
+      console.error(`Nearby FCM failed for ${ids[i]}: ${err && err.code}`);
+    });
+  });
+  await Promise.all(sends);
+
+  // Keep a record on the alert of how many nearby helpers were asked.
+  await admin.firestore().collection("alerts").doc(alertId)
+      .update({nearbyHelpersNotified: tokens.length})
+      .catch(() => {});
+}
+
+// ─────────────────────────────────────────────────────────────────
 // Triggered when a new alert is created in Firestore
 // Sends FCM push notification to all devices in the same company
 // ─────────────────────────────────────────────────────────────────
@@ -69,11 +194,6 @@ exports.onAlertCreated = onDocumentCreated("alerts/{alertId}", async (event) => 
       .where("companyId", "==", companyId)
       .get();
 
-  if (devicesSnap.empty) {
-    console.log("No devices found for company:", companyId);
-    return;
-  }
-
   // Collect FCM tokens
   const tokens = [];
   const tokenDeviceIds = [];
@@ -84,6 +204,14 @@ exports.onAlertCreated = onDocumentCreated("alerts/{alertId}", async (event) => 
       tokenDeviceIds.push(doc.id);
     }
   });
+
+  // v1.22: also alert opted-in helpers nearby who are NOT in this company.
+  // Runs even if the company itself has no devices with tokens.
+  try {
+    await notifyNearbyHelpers(event.params.alertId, alert, title, isUrgent);
+  } catch (e) {
+    console.error("Nearby helpers error:", e);
+  }
 
   if (tokens.length === 0) {
     console.log("No FCM tokens found for company:", companyId);
@@ -298,6 +426,176 @@ exports.onDeviceCreated = onDocumentCreated("devices/{deviceId}", async (event) 
     console.log(`Admin notify sent: ${companyName} - ${role}`);
   } catch (error) {
     console.error("Admin notify FCM error:", error);
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────
+// v1.22 DAILY CHECK-IN
+// A person (e.g. someone living alone) switches on "Daily check-in"
+// and picks a time. Their device doc carries:
+//   checkInEnabled: true
+//   checkInTime: "10:00"            (South African time)
+//   checkInPausedUntil: Timestamp   (optional)
+//   checkInLastOkAt: Timestamp      (set by the app: "I'm OK" or opening the app)
+// This function runs every 5 minutes and, for each person:
+//   1. At their check-in time, if they have not checked in since 04:00
+//      today, sends THEM a reminder: "Tap to say you're OK".
+//   2. 15 minutes after the reminder, if still nothing, alerts their
+//      watchers: officers in their company + linked family members.
+//   3. If they check in after watchers were alerted, tells the
+//      watchers they are OK.
+// Bookkeeping fields written here: checkInReminderDate,
+// checkInReminderAt, checkInMissedDate, checkInMissedAt,
+// checkInOkNotifiedDate.
+// ─────────────────────────────────────────────────────────────────
+const CHECKIN_TZ_OFFSET_HOURS = 2; // South Africa (no daylight saving)
+const CHECKIN_DAY_START_HOUR = 4; // check-ins after 04:00 count for "today"
+const CHECKIN_ESCALATE_MINUTES = 15;
+
+// Returns {dateStr, minutesNow, dayStartMs} for South African local time.
+function saLocalNow(nowMs) {
+  const local = new Date(nowMs + CHECKIN_TZ_OFFSET_HOURS * 3600 * 1000);
+  const y = local.getUTCFullYear();
+  const m = String(local.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(local.getUTCDate()).padStart(2, "0");
+  const minutesNow = local.getUTCHours() * 60 + local.getUTCMinutes();
+  const midnightLocalAsUtcMs = Date.UTC(y, local.getUTCMonth(), local.getUTCDate()) -
+      CHECKIN_TZ_OFFSET_HOURS * 3600 * 1000;
+  const dayStartMs = midnightLocalAsUtcMs + CHECKIN_DAY_START_HOUR * 3600 * 1000;
+  return {dateStr: `${y}-${m}-${d}`, minutesNow, dayStartMs};
+}
+
+function parseHHMM(s) {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || ""));
+  if (!m) return 10 * 60;
+  return Math.min(23, Number(m[1])) * 60 + Math.min(59, Number(m[2]));
+}
+
+const tsMs = (t) => (t && t.toMillis ? t.toMillis() : 0);
+
+// Officers in the same company + family linked to this person.
+async function checkInWatcherTokens(deviceId, d) {
+  const db = admin.firestore();
+  const tokens = new Map(); // token -> deviceId (dedupe)
+  const add = (doc) => {
+    const x = doc.data();
+    if (doc.id !== deviceId && x.fcmToken && x.removedByMember !== true) {
+      tokens.set(x.fcmToken, doc.id);
+    }
+  };
+  if (d.companyId) {
+    const officers = await db.collection("devices")
+        .where("companyId", "==", d.companyId)
+        .where("role", "==", "officer").get();
+    officers.forEach(add);
+  }
+  const family = await db.collection("devices")
+      .where("linkedMemberId", "==", deviceId).get();
+  family.forEach(add);
+  if (d.linkedMemberId) {
+    const member = await db.collection("devices").doc(d.linkedMemberId).get();
+    if (member.exists) add(member);
+  }
+  return [...tokens.keys()];
+}
+
+async function sendToTokens(tokens, message) {
+  if (tokens.length === 0) return 0;
+  const res = await admin.messaging().sendEachForMulticast({...message, tokens});
+  return res.successCount;
+}
+
+exports.checkInMonitor = onSchedule({
+  schedule: "every 5 minutes",
+  timeZone: "Africa/Johannesburg",
+}, async () => {
+  const db = admin.firestore();
+  const nowMs = Date.now();
+  const {dateStr, minutesNow, dayStartMs} = saLocalNow(nowMs);
+
+  const snap = await db.collection("devices")
+      .where("checkInEnabled", "==", true).get();
+  if (snap.empty) return;
+
+  for (const doc of snap.docs) {
+    const d = doc.data();
+    try {
+      if (tsMs(d.checkInPausedUntil) > nowMs) continue;
+
+      const lastOk = tsMs(d.checkInLastOkAt);
+      const okToday = lastOk >= dayStartMs;
+
+      // Get a display name once.
+      let name = "Someone";
+      const prof = await db.collection("profiles").doc(doc.id).get();
+      if (prof.exists && prof.data().name) name = String(prof.data().name);
+      const firstName = name.trim().split(/\s+/)[0];
+
+      // 3. Checked in after watchers were alerted -> tell them all is OK.
+      if (okToday && d.checkInMissedDate === dateStr &&
+          lastOk > tsMs(d.checkInMissedAt) &&
+          d.checkInOkNotifiedDate !== dateStr) {
+        const tokens = await checkInWatcherTokens(doc.id, d);
+        await sendToTokens(tokens, {
+          notification: {
+            title: `${firstName} has checked in`,
+            body: `${firstName} tapped "I'm OK". No action needed.`,
+          },
+          data: {kind: "CHECKIN_OK", deviceId: doc.id},
+          android: {priority: "high", notification: {channelId: "sos_alerts", defaultSound: true}},
+        });
+        await doc.ref.update({checkInOkNotifiedDate: dateStr});
+        continue;
+      }
+
+      if (okToday) continue;
+      if (minutesNow < parseHHMM(d.checkInTime)) continue;
+
+      // 1. Reminder to the person.
+      if (d.checkInReminderDate !== dateStr) {
+        if (d.fcmToken) {
+          await admin.messaging().send({
+            token: d.fcmToken,
+            notification: {
+              title: "Good morning! Are you OK?",
+              body: "Tap here to let your family know you're OK.",
+            },
+            data: {kind: "CHECKIN_REMINDER"},
+            android: {priority: "high", notification: {channelId: "sos_alerts", defaultSound: true}},
+          }).catch((e) => console.error("Check-in reminder failed:", e && e.code));
+        }
+        await doc.ref.update({
+          checkInReminderDate: dateStr,
+          checkInReminderAt: admin.firestore.Timestamp.fromMillis(nowMs),
+        });
+        continue;
+      }
+
+      // 2. Still nothing 15 minutes after the reminder -> alert watchers.
+      const remindedAt = tsMs(d.checkInReminderAt);
+      if (d.checkInMissedDate !== dateStr &&
+          nowMs - remindedAt >= CHECKIN_ESCALATE_MINUTES * 60 * 1000) {
+        const tokens = await checkInWatcherTokens(doc.id, d);
+        const sent = await sendToTokens(tokens, {
+          notification: {
+            title: `${firstName} hasn't checked in today`,
+            body: `No "I'm OK" from ${firstName} since the ${d.checkInTime || "10:00"} check-in. Please call to make sure they're OK.`,
+          },
+          data: {kind: "CHECKIN_MISSED", deviceId: doc.id, name: name},
+          android: {
+            priority: "high",
+            notification: {channelId: "sos_alerts", priority: "max", sound: "siren", defaultSound: false},
+          },
+        });
+        console.log(`Check-in missed for ${doc.id}; alerted ${sent} watchers`);
+        await doc.ref.update({
+          checkInMissedDate: dateStr,
+          checkInMissedAt: admin.firestore.Timestamp.fromMillis(nowMs),
+        });
+      }
+    } catch (e) {
+      console.error(`Check-in error for ${doc.id}:`, e);
+    }
   }
 });
 
