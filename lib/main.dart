@@ -1950,6 +1950,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
   final _allergiesCtrl = TextEditingController();
   final _conditionsCtrl = TextEditingController();
   final _medicationsCtrl = TextEditingController();
+  final _medicalAidCtrl = TextEditingController();
+  final _medicalAidNoCtrl = TextEditingController();
   final _contact1NameCtrl = TextEditingController();
   final _contact1PhoneCtrl = TextEditingController();
   final _contact1RelCtrl = TextEditingController();
@@ -2033,6 +2035,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       _allergiesCtrl.text = d['allergies'] ?? '';
       _conditionsCtrl.text = d['conditions'] ?? '';
       _medicationsCtrl.text = d['medications'] ?? '';
+      _medicalAidCtrl.text = d['medicalAid'] ?? '';
+      _medicalAidNoCtrl.text = d['medicalAidNumber'] ?? '';
       _contact1NameCtrl.text = d['contact1Name'] ?? '';
       _contact1PhoneCtrl.text = d['contact1Phone'] ?? '';
       _contact1RelCtrl.text = d['contact1Rel'] ?? '';
@@ -2077,6 +2081,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
       'allergies': _allergiesCtrl.text.trim(),
       'conditions': _conditionsCtrl.text.trim(),
       'medications': _medicationsCtrl.text.trim(),
+      'medicalAid': _medicalAidCtrl.text.trim(),
+      'medicalAidNumber': _medicalAidNoCtrl.text.trim(),
       'contact1Name': _contact1NameCtrl.text.trim(),
       'contact1Phone': _contact1PhoneCtrl.text.trim(),
       'contact1Rel': _contact1RelCtrl.text.trim(),
@@ -2244,6 +2250,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     _allergiesCtrl.dispose();
     _conditionsCtrl.dispose();
     _medicationsCtrl.dispose();
+    _medicalAidCtrl.dispose();
+    _medicalAidNoCtrl.dispose();
     _contact1NameCtrl.dispose();
     _contact1PhoneCtrl.dispose();
     _contact1RelCtrl.dispose();
@@ -2308,6 +2316,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       maxLines: 2),
                   _field("Current Medications", _medicationsCtrl,
                       maxLines: 2),
+                  _field("Medical Aid (e.g. Discovery Health)",
+                      _medicalAidCtrl),
+                  _field("Medical Aid Number", _medicalAidNoCtrl),
                   _sectionHeader(
                       "Emergency Contact 1", Icons.contact_phone),
                   Align(
@@ -4138,6 +4149,10 @@ class _SOSScreenState extends State<SOSScreen>
                             fontFamily: 'monospace'),
                       ),
                     ),
+                  // v1.22.2: keep the bottom buttons clear of Android's
+                  // navigation bar (edge-to-edge on newer phones)
+                  SizedBox(
+                      height: MediaQuery.of(context).viewPadding.bottom + 24),
                 ],
               ),
             ),
@@ -5265,6 +5280,12 @@ class _VersionScreenState extends State<VersionScreen> {
 
   static const List<Map<String, String>> _changelog = [
     {
+      'version': '1.22.2',
+      'notes': 'New: Medical aid name and number in your profile, shown to '
+          'responders. Fixed: the Lost/Fuel/Breakdown/Other buttons no '
+          'longer hide behind the phone\'s navigation bar.'
+    },
+    {
       'version': '1.22.0',
       'notes': 'New: Help people nearby. Switch it on to be alerted when '
           'someone near you needs help, even if they are not in your club '
@@ -5970,6 +5991,8 @@ class _OfficerDashboardState extends State<OfficerDashboard> {
               _profileRow("Allergies", profile['allergies']),
               _profileRow("Conditions", profile['conditions']),
               _profileRow("Medications", profile['medications']),
+              _profileRow("Medical Aid", profile['medicalAid']),
+              _profileRow("Medical Aid No.", profile['medicalAidNumber']),
             ]),
             _profileSection(
                 "Emergency Contacts", Icons.contact_phone, [

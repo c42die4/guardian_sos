@@ -1,7 +1,7 @@
 name: guardian_sos
 description: Professional Emergency Response System
 publish_to: 'none'
-version: 1.22.1+26
+version: 1.22.2+27
 environment:
   sdk: '>=3.0.0 <4.0.0'
 dependencies:
