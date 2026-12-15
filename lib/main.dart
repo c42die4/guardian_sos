@@ -31,6 +31,7 @@ import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 import 'nearby_help.dart';
 import 'checkin.dart';
+import 'groups.dart';
 
 Uint8List _generateBeepTone({int frequency = 900, int durationMs = 150, int sampleRate = 44100}) {
   final int numSamples = (sampleRate * durationMs / 1000).round();
@@ -1614,13 +1615,9 @@ class _AppShellState extends State<AppShell> {
   }
 
   void _listenForAlerts() {
-    FirebaseFirestore.instance
-        .collection('alerts')
-        .where('status', isEqualTo: 'ACTIVE')
-        .where('companyId', isEqualTo: widget.company.id)
-        .snapshots()
-        .listen((snap) {
-      if (mounted) setState(() => _activeAlertCount = snap.docs.length);
+    // v1.23: own group's alerts + alerts sent to this group from elsewhere
+    activeAlertsForGroup(widget.company.id).listen((list) {
+      if (mounted) setState(() => _activeAlertCount = list.length);
     });
   }
 
@@ -2295,6 +2292,23 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       child: const Text(
                         "Please fill in your profile so emergency responders have the information they need.",
                         style: TextStyle(fontSize: 14),
+                      ),
+                    ),
+                  // v1.23: join or leave extra groups
+                  if (!widget.isFirstTime)
+                    Card(
+                      color: Colors.white10,
+                      child: ListTile(
+                        leading: const Icon(Icons.groups, color: Colors.orange),
+                        title: const Text('My groups'),
+                        subtitle: const Text(
+                            'Join another club, complex or group',
+                            style: TextStyle(color: Colors.grey)),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => const MyGroupsScreen())),
                       ),
                     ),
                   _sectionHeader(
@@ -3493,8 +3507,11 @@ class _SOSScreenState extends State<SOSScreen>
             (deviceDoc.data()?['linkedMemberName'] ?? '').toString();
       }
 
+      // v1.23: main group + chosen extra groups
+      final targetIds = await alertTargetCompanyIds(widget.company.id);
       DocumentReference doc =
           await FirebaseFirestore.instance.collection('alerts').add({
+        'companyIds': targetIds,
         'userName': profile['name'] ?? 'User',
         'mobilePhone': profile['mobilePhone'] ?? '',
         'lat': pos.latitude,
@@ -3526,13 +3543,15 @@ class _SOSScreenState extends State<SOSScreen>
 
       // SOS/Crash are urgent - rely on guaranteed FCM push, not WhatsApp (requires a manual tap to send)
       // Notify the whole company, respecting radius preferences
-      await _notifyCompany(
-        widget.company.id,
-        profile['name'] ?? 'Rider',
-        pos.latitude,
-        pos.longitude,
-        alertType: isCrash ? 'CRASH' : 'SOS',
-      );
+      for (final cid in targetIds) {
+        await _notifyCompany(
+          cid,
+          profile['name'] ?? 'Rider',
+          pos.latitude,
+          pos.longitude,
+          alertType: isCrash ? 'CRASH' : 'SOS',
+        );
+      }
     } catch (e) {
       debugPrint("SOS Error: $e");
       if (mounted) {
@@ -3636,7 +3655,10 @@ class _SOSScreenState extends State<SOSScreen>
           desiredAccuracy: LocationAccuracy.high);
       final profile = await _getProfileSnapshot();
       final deviceId = await getDeviceId();
+      // v1.23: main group + chosen extra groups
+      final targetIds = await alertTargetCompanyIds(widget.company.id);
       final doc = await FirebaseFirestore.instance.collection('alerts').add({
+        'companyIds': targetIds,
         'userName': profile['name'] ?? 'Rider',
         'mobilePhone': profile['mobilePhone'] ?? '',
         'lat': pos.latitude,
@@ -3656,14 +3678,16 @@ class _SOSScreenState extends State<SOSScreen>
       await _sendWhatsAppAlerts(profile, pos.latitude, pos.longitude,
           alertType: type, customMessage: customMessage.isNotEmpty ? customMessage : null);
       // Notify the whole company, respecting radius preferences
-      await _notifyCompany(
-        widget.company.id,
-        profile['name'] ?? 'Rider',
-        pos.latitude,
-        pos.longitude,
-        alertType: type,
-        customMessage: customMessage.isNotEmpty ? customMessage : null,
-      );
+      for (final cid in targetIds) {
+        await _notifyCompany(
+          cid,
+          profile['name'] ?? 'Rider',
+          pos.latitude,
+          pos.longitude,
+          alertType: type,
+          customMessage: customMessage.isNotEmpty ? customMessage : null,
+        );
+      }
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(label + ' alert sent - organiser notified!'),
@@ -3876,6 +3900,10 @@ class _SOSScreenState extends State<SOSScreen>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  // v1.23: which groups hear this phone's SOS
+                  AlertingBar(
+                      mainCompanyId: widget.company.id,
+                      mainCompanyName: widget.company.name),
                   TextField(
                     controller: _nameController,
                     decoration: InputDecoration(
@@ -5280,6 +5308,13 @@ class _VersionScreenState extends State<VersionScreen> {
 
   static const List<Map<String, String>> _changelog = [
     {
+      'version': '1.23.0',
+      'notes': 'New: My groups (Profile). Join another club, complex or '
+          'group with its member code. Your SOS goes to all your groups; '
+          'choose which with the Alerting bar on the main screen. '
+          'Responders now get a clear message when an alert is cancelled.'
+    },
+    {
       'version': '1.22.2',
       'notes': 'New: Medical aid name and number in your profile, shown to '
           'responders. Fixed: the Lost/Fuel/Breakdown/Other buttons no '
@@ -5540,6 +5575,8 @@ class OfficerDashboard extends StatefulWidget {
 }
 
 class _OfficerDashboardState extends State<OfficerDashboard> {
+  // v1.23: created once so rebuilds don't re-subscribe
+  Stream<List<QueryDocumentSnapshot>>? _alertsStream;
   Future<void> _notifyCompanyOfUpdate(
       String companyId, String excludeDeviceId, String message) async {
     try {
@@ -6140,19 +6177,15 @@ class _OfficerDashboardState extends State<OfficerDashboard> {
   Widget build(BuildContext context) {
     final color = widget.company.primaryColor;
 
-    return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('alerts')
-          .where('status', isEqualTo: 'ACTIVE')
-          .where('companyId', isEqualTo: widget.company.id)
-          .orderBy('timestamp', descending: false)
-          .snapshots(),
+    // v1.23: own group's alerts + alerts sent to this group from elsewhere
+    return StreamBuilder<List<QueryDocumentSnapshot>>(
+      stream: _alertsStream ??= activeAlertsForGroup(widget.company.id),
       builder: (context, snapshot) {
         if (!snapshot.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
         // Filter by response radius
-        final allAlerts = snapshot.data!.docs;
+        final allAlerts = snapshot.data!;
         final alerts = allAlerts.where((doc) {
           final data = doc.data() as Map<String, dynamic>;
           return _withinRadius(data);

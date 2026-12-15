@@ -23,6 +23,22 @@ admin.initializeApp();
 // ─────────────────────────────────────────────────────────────────
 const NEARBY_MAX_AGE_HOURS = 12;
 
+// v1.23 MULTIPLE GROUPS: an alert may be sent to several groups.
+// alert.companyIds lists them (always including alert.companyId);
+// older alerts only have companyId.
+function alertTargets(alert) {
+  const ids = Array.isArray(alert.companyIds) ? alert.companyIds.filter((c) => typeof c === "string" && c) : [];
+  if (alert.companyId && !ids.includes(alert.companyId)) ids.unshift(alert.companyId);
+  return ids.slice(0, 30); // Firestore "in" limit
+}
+
+async function devicesInGroups(groupIds) {
+  if (groupIds.length === 0) return [];
+  const snap = await admin.firestore().collection("devices")
+      .where("companyId", "in", groupIds).get();
+  return snap.docs;
+}
+
 function helpCategory(helpType) {
   switch (helpType) {
     case "SOS":
@@ -71,7 +87,7 @@ async function notifyNearbyHelpers(alertId, alert, title, isUrgent) {
     const d = doc.data();
     if (!d.fcmToken) return;
     if (doc.id === alert.deviceId) return; // the person in trouble
-    if (d.companyId === alert.companyId) return; // already notified by company
+    if (alertTargets(alert).includes(d.companyId)) return; // already notified via their group
     const types = Array.isArray(d.helpTypes) ? d.helpTypes : ["EMERGENCY"];
     if (!types.includes(category)) return;
     const seen = d.helpSeenAt && d.helpSeenAt.toMillis ? d.helpSeenAt.toMillis() : 0;
@@ -188,18 +204,17 @@ exports.onAlertCreated = onDocumentCreated("alerts/{alertId}", async (event) => 
 
   const mapsLink = `https://www.google.com/maps?q=${lat},${lng}`;
 
-  // Get all devices in the company
-  const devicesSnap = await admin.firestore()
-      .collection("devices")
-      .where("companyId", "==", companyId)
-      .get();
+  // Get all devices in every group this alert was sent to (v1.23)
+  const targetGroups = alertTargets(alert);
+  const deviceDocs = await devicesInGroups(targetGroups);
 
-  // Collect FCM tokens
+  // Collect FCM tokens (no duplicates, never the sender)
   const tokens = [];
   const tokenDeviceIds = [];
-  devicesSnap.forEach((doc) => {
+  deviceDocs.forEach((doc) => {
+    if (doc.id === alert.deviceId) return;
     const token = doc.data().fcmToken;
-    if (token) {
+    if (token && !tokens.includes(token)) {
       tokens.push(token);
       tokenDeviceIds.push(doc.id);
     }
@@ -218,7 +233,7 @@ exports.onAlertCreated = onDocumentCreated("alerts/{alertId}", async (event) => 
     return;
   }
 
-  console.log(`Sending FCM to ${tokens.length} devices for ${companyId}`);
+  console.log(`Sending FCM to ${tokens.length} devices for ${targetGroups.join(",")}`);
 
   // Send to all devices
   const message = {
@@ -281,6 +296,12 @@ exports.onAlertUpdated = onDocumentUpdated("alerts/{alertId}", async (event) => 
     title = "Alert Update";
     body = `Alert resolved by ${after.resolvedBy || "an officer"}.`;
     excludeDeviceId = after.resolvedByDeviceId || null;
+  } else if (before.status === "ACTIVE" && after.status === "CANCELLED") {
+    // v1.23: clear "false alarm" message when the person cancels
+    const who = after.userName || "The person";
+    title = `${who} cancelled the alert`;
+    body = `${who} says they are OK. No response needed.`;
+    excludeDeviceId = after.deviceId || null;
   } else {
     const beforeResponders = before.responders || [];
     const afterResponders = after.responders || [];
@@ -297,22 +318,19 @@ exports.onAlertUpdated = onDocumentUpdated("alerts/{alertId}", async (event) => 
 
   if (!title) return;
 
-  const devicesSnap = await admin.firestore()
-      .collection("devices")
-      .where("companyId", "==", companyId)
-      .get();
+  const deviceDocs = await devicesInGroups(alertTargets(after));
 
-  if (devicesSnap.empty) {
+  if (deviceDocs.length === 0) {
     console.log("No devices found for company:", companyId);
     return;
   }
 
   const tokens = [];
   const tokenDeviceIds = [];
-  devicesSnap.forEach((doc) => {
+  deviceDocs.forEach((doc) => {
     if (doc.id === excludeDeviceId) return;
     const token = doc.data().fcmToken;
-    if (token) {
+    if (token && !tokens.includes(token)) {
       tokens.push(token);
       tokenDeviceIds.push(doc.id);
     }
