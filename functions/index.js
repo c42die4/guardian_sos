@@ -32,11 +32,45 @@ function alertTargets(alert) {
   return ids.slice(0, 30); // Firestore "in" limit
 }
 
+// v1.23.1: a device belongs to a group if it is its MAIN group (companyId)
+// or one of its EXTRA groups (extraCompanyIds, joined via "My groups").
 async function devicesInGroups(groupIds) {
   if (groupIds.length === 0) return [];
-  const snap = await admin.firestore().collection("devices")
-      .where("companyId", "in", groupIds).get();
-  return snap.docs;
+  const col = admin.firestore().collection("devices");
+  const [mainSnap, extraSnap] = await Promise.all([
+    col.where("companyId", "in", groupIds).get(),
+    col.where("extraCompanyIds", "array-contains-any", groupIds).get(),
+  ]);
+  const byId = new Map();
+  mainSnap.docs.forEach((d) => byId.set(d.id, d));
+  extraSnap.docs.forEach((d) => byId.set(d.id, d));
+  return [...byId.values()];
+}
+
+// v1.23.1: true if this device is already in one of the alert's groups.
+function inAlertGroups(device, alert) {
+  const targets = alertTargets(alert);
+  if (targets.includes(device.companyId)) return true;
+  const extras = Array.isArray(device.extraCompanyIds) ? device.extraCompanyIds : [];
+  return extras.some((g) => targets.includes(g));
+}
+
+// v1.23.1: remove notification tokens that FCM says are dead (app
+// reinstalled, data cleared, phone reset) so they stop failing.
+async function removeDeadTokens(response, tokenDeviceIds) {
+  const dead = [];
+  response.responses.forEach((resp, i) => {
+    const code = resp.error && resp.error.code;
+    if (code === "messaging/registration-token-not-registered" ||
+        code === "messaging/invalid-registration-token") {
+      dead.push(tokenDeviceIds[i]);
+    }
+  });
+  await Promise.all(dead.map((id) =>
+    admin.firestore().collection("devices").doc(id)
+        .update({fcmToken: admin.firestore.FieldValue.delete()})
+        .catch((e) => console.error(`Could not clear token for ${id}:`, e))));
+  if (dead.length) console.log(`Removed dead tokens: ${dead.join(",")}`);
 }
 
 function helpCategory(helpType) {
@@ -87,7 +121,7 @@ async function notifyNearbyHelpers(alertId, alert, title, isUrgent) {
     const d = doc.data();
     if (!d.fcmToken) return;
     if (doc.id === alert.deviceId) return; // the person in trouble
-    if (alertTargets(alert).includes(d.companyId)) return; // already notified via their group
+    if (inAlertGroups(d, alert)) return; // already notified via their group
     const types = Array.isArray(d.helpTypes) ? d.helpTypes : ["EMERGENCY"];
     if (!types.includes(category)) return;
     const seen = d.helpSeenAt && d.helpSeenAt.toMillis ? d.helpSeenAt.toMillis() : 0;
@@ -269,6 +303,7 @@ exports.onAlertCreated = onDocumentCreated("alerts/{alertId}", async (event) => 
         console.error(`FCM failed for device ${tokenDeviceIds[i]}: ${resp.error && resp.error.code} - ${resp.error && resp.error.message}`);
       }
     });
+    await removeDeadTokens(response, tokenDeviceIds);
   } catch (error) {
     console.error("FCM send error:", error);
   }
@@ -370,6 +405,7 @@ exports.onAlertUpdated = onDocumentUpdated("alerts/{alertId}", async (event) => 
         console.error(`Update FCM failed for device ${tokenDeviceIds[i]}: ${resp.error && resp.error.code} - ${resp.error && resp.error.message}`);
       }
     });
+    await removeDeadTokens(response, tokenDeviceIds);
   } catch (error) {
     console.error("Update FCM send error:", error);
   }
